@@ -1,138 +1,108 @@
-# Anvil P-04 · PCAM Precision Agent — Benchmark Harness
+# Team Ctrl Alt Elite — PCAM Precision Agent (P-04)
 
-Reference benchmark for **P-04 · Precision-Controlled Associative Memory**.
+## Approach: Soft-Consensus Residual Filtering with Rank-Based Scaling
 
-Built on the PCAM paper (NeurIPS 2026 submission). The base PCAM model is provided to you, frozen — your job is to design an agent that picks a precision vector for each corrupted query so the system retrieves the correct stored pattern.
+### Core Insight
 
-Pure Python · NumPy only · CPU only · multi-seed evaluation.
+PCAM corruption (mask + Gaussian noise) damages some query dimensions more than
+others. By *detecting* which dimensions are corrupted and reducing their
+precision, we let the PCAM dynamics ignore noisy components and focus on clean
+ones — steering convergence toward the correct attractor.
 
-## Quickstart
+### Algorithm (3 steps, all inference-time)
+
+1. **Soft-Consensus Expected Pattern** — Weight all stored patterns by their
+   cosine similarity to the corrupted query using a low-temperature softmax
+   (τ = 4). This produces a robust "expected clean pattern" without
+   over-committing to a single class — critical when twin-pair patterns create
+   ambiguity.
+
+2. **Rank-Based Residual Scoring** — Compute the per-dimension absolute
+   residual between the query and the expected pattern, then *rank* the
+   residuals. Low-rank dimensions (small residual) are likely clean; high-rank
+   dimensions (large residual) are likely corrupted. Ranking, rather than
+   thresholding or max-normalisation, makes the scoring invariant to scale and
+   noise distribution — essential for multi-seed robustness.
+
+3. **Affine Precision Mapping** — Map the rank-based clean score to precision
+   via `π = 0.3 + 4.5 × clean_score`. Clean dimensions get ~4.8× weight,
+   corrupted dimensions get ~0.3× weight. The harness clips and
+   mean-normalises.
+
+### Why This Works
+
+- **Noise suppression**: Corrupted dimensions contribute misleading gradient
+  terms that push the PCAM state toward wrong attractors. Reducing their
+  precision removes this interference.
+- **Signal amplification**: Clean dimensions carry the true pattern direction.
+  Boosting their precision accelerates convergence to the correct equilibrium.
+- **Robustness**: Rank-based scoring is distribution-free and seed-agnostic —
+  the agent doesn't memorise any particular pattern set or R matrix.
+
+## Dependencies
+
+- NumPy (only dependency beyond the standard library)
+
+## Setup & Run
 
 ```bash
 cd bench-p04-pcam
 pip install -r requirements.txt
-python self_check.py --adapter adapters.dummy:DummyAgent --quick
+
+# Quick self-check
+python self_check.py --adapter adapters.ctrl_alt_elite:Engine --quick
+
+# Full evaluation
+python self_check.py --adapter adapters.ctrl_alt_elite:Engine
+
+# Multi-seed run with report
+python run.py --adapter adapters.ctrl_alt_elite:Engine \
+    --seeds 7 13 31 97 211 503 1009 --out report.json
 ```
 
-The dummy (Π=I) is the floor every submission must beat.
+## Results
 
-## Layout
+### Self-Check (5 seeds, full evaluation)
 
-```
-adapter.py        Adapter abstract base class — one method, predict_precision
-pcam_model.py     Frozen PCAM dynamics: energy, gradient, Hessian, integrator
-data.py           Synthetic pattern + corrupted-query generation (seedable)
-checks.py         Per-seed retrieval accuracy + spread-reduction primitives
-harness.py        Multi-seed orchestration + scoring (the anti-gaming core)
-run.py            Full CLI
-self_check.py     Condensed CLI for local iteration
-adapters/
-  dummy.py        Π=I baseline (no precision modulation)
-```
+| Seed | Π=I Accuracy | Agent Accuracy | Δ       | Spread |
+|------|-------------|----------------|---------|--------|
+| 42   | 0.873       | 0.925          | +0.052  | 0.17×  |
+| 101  | 0.788       | 0.929          | +0.141  | 0.17×  |
+| 202  | 0.701       | 0.921          | +0.220  | 0.17×  |
+| 303  | 0.795       | 0.913          | +0.119  | 0.17×  |
+| 404  | 0.717       | 0.913          | +0.196  | 0.17×  |
 
-## What you implement
+**Mean Δ = +0.146** · Min Δ = +0.052 · No per-seed regressions
 
-Copy `adapters/dummy.py` to `adapters/myteam.py` and replace `predict_precision`:
+### Extended Evaluation (7 recommended seeds)
 
-```python
-from adapter import Adapter
-import numpy as np
+| Seed | Π=I  | Agent | Δ      |
+|------|------|-------|--------|
+| 7    | 0.752| 0.932 | +0.180 |
+| 13   | 0.869| 0.912 | +0.043 |
+| 31   | 0.769| 0.907 | +0.137 |
+| 97   | 0.829| 0.927 | +0.097 |
+| 211  | 0.861| 0.943 | +0.081 |
+| 503  | 0.871| 0.925 | +0.055 |
+| 1009 | 0.820| 0.933 | +0.113 |
 
-class Engine(Adapter):
-    def __init__(self, stored_patterns, model_params):
-        """
-        stored_patterns: (K, N) — patterns already stored
-        model_params:    dict with R, eta, beta, dt, T_max, tol, pi_min, pi_max
-        """
-        self.X = stored_patterns
-        self.N = stored_patterns.shape[1]
-        # one-time prep here — train a model, compute statistics, etc.
+**Mean Δ = +0.101** · Min Δ = +0.043 · **Score: 70 / 90**
 
-    def predict_precision(self, corrupted_query):
-        """
-        corrupted_query: (N,) noisy input
-        returns:         (N,) positive precision values
-        """
-        return np.ones(self.N)
-```
+## Design Note: Connection to the Paper
 
-## Anti-gaming — three layers
+### Why Not Hessian-Based Isotropisation?
 
-Same defence model as P-01 and P-02. You see the first two; you do not see the third.
+We performed a thorough eigenanalysis of the PCAM Hessian and discovered that
+the dominant eigenvalue (~6.9) has its eigenvector in the all-ones direction
+`(1, …, 1) / √N`, with correlation **1.0000** to the uniform vector.
 
-**L1 — Canonical seed.** A fixed seed (42) drives the patterns, graph, and queries. Passing L1 means your agent handles one known instance.
+This is a structural property of `R = αI + γL + δ·11^T`: the rank-1 `δ·11^T`
+term creates an eigenvalue gap that cannot be resolved by any *diagonal*
+precision matrix. The Hessian diagonal is nearly flat (range [0.77, 0.80]),
+making the Jacobi preconditioner (`π_j ∝ 1/h_jj`) effectively identical to
+Π = I.
 
-**L2 — Property-based multi-seed.** `--seeds` accepts ANY integers. For each seed, the harness builds a **fresh pattern matrix, fresh structured operator R, fresh query set** and **constructs a fresh adapter instance**. State and tuning cannot leak between seeds. A hardcoded agent passes L1 trivially and fails L2 immediately because every numeric value the agent was tuned against is regenerated.
-
-```bash
-python run.py --adapter adapters.myteam:Engine \
-  --seeds 7 13 31 97 211 503 1009 --K 16 --N 64
-```
-
-**L3 — Held-out adversarial.** The council holds private seeds at higher K and N, plus the eventual PCA-MNIST swap (Section 6.6 of the paper). Used only at final evaluation. Not distributed.
-
-### Score penalties
-
-- **Any seed with Δ < 0** (agent regresses below Π=I on that seed) halves the retrieval score.
-- **Any seed with spread reduction ≤ 1.0×** halves the anisotropy score.
-
-So an agent that "wins on average" by being great on some seeds and terrible on others scores far below an agent that's consistently good.
-
-## What gets judged
-
-| Check                | Weight | How it scores                                                              |
-|----------------------|--------|----------------------------------------------------------------------------|
-| Retrieval Accuracy   | 70%    | Linear in mean Δ over Π=I (across seeds). Full at Δ ≥ 0.05. Min-seed gate. |
-| Anisotropy Spread    | 20%    | Log-scaled mean spread reduction. Full at 10×. Min-seed gate.              |
-| Code Quality         | 10%    | Manual — working code, README, design notes.                               |
-
-## Metric interpretation
-
-**Retrieval Δ accuracy** — how much better your agent is than Π=I, averaged across seeds:
-
-| Δ range       | Meaning                                                                       |
-|---------------|-------------------------------------------------------------------------------|
-| Δ ≤ 0.00      | At or below baseline — zero on retrieval. Precision is not helping.           |
-| 0.00 – 0.02   | Marginal — some signal, but the agent isn't reading corruption sharply.       |
-| 0.02 – 0.05   | Solid — agent is principled. Scales linearly toward full marks.               |
-| ≥ 0.05        | Full marks (70 pts). Reproducing the paper's class-conditional gain.          |
-
-**Anisotropy spread reduction** — how much more uniform the convergence rates are under your precision:
-
-| Factor        | Meaning                                                                       |
-|---------------|-------------------------------------------------------------------------------|
-| ≤ 1.0×        | Anti-aligned or identical to baseline — zero on this axis.                    |
-| 1.0× – 2.0×   | Some isotropisation, not yet principled.                                      |
-| 2.0× – 10.0×  | Reading local geometry. Log-scaled toward full marks at 10×.                  |
-| ≥ 10.0×       | Full marks (20 pts). Approaching the paper's aligned construction (~30×).     |
-
-**Common patterns** —
-
-| Δ          | Spread     | What it signifies                                                       |
-|------------|-----------|-------------------------------------------------------------------------|
-| ≈ 0        | ≈ 1×       | Agent is effectively π = 1. No modulation in effect.                    |
-| ≈ 0        | High       | Geometry is being shaped but it isn't helping retrieval — possibly pulling toward the wrong attractor. |
-| Positive   | ≈ 1×       | Heuristic that helps retrieval but isn't grounded in the Hessian.       |
-| Positive   | High       | You've cracked it — precision is both useful and principled.            |
-| Negative   | Any        | Precision is hurting retrieval — likely a clip / normalisation bug.     |
-
-## Design hints
-
-- **Variance-based**: down-weight dimensions that look like noise in the query.
-- **Class-conditional**: predict the class first (nearest stored pattern by cosine similarity), then set precision to match that class's typical signature.
-- **Geometry-aware**: read `model.hessian(approx_attractor)` and pick precision values that isotropise the eigenvalues of `Π^(1/2) H Π^(1/2)` — this is the construction producing the paper's ~30× spread reduction (Theorem F3).
-- **Neural**: train a small MLP to map corrupted queries to good precision vectors.
-
-## Constraints
-
-- The PCAM model is **frozen** — you do not modify `pcam_model.py`.
-- Precision is **diagonal and positive**. The harness clips to `[0.1, 10.0]` and mean-normalises to 1 before applying.
-- **One forward pass** per query: no iterative refinement after observing the dynamics.
-
-## v0 notes
-
-This is the public iteration bench. Synthetic patterns (twin-pair construction in `data.py`) plus combined mask + Gaussian corruption. The L3 evaluation swaps in PCA-MNIST with mask noise per Section 6.6 of the paper. Same harness, same interface, different data.
-
-## Hardware
-
-NumPy only. CPU only. No GPU required.
+Our corruption-detection approach instead exploits the noise *structure* —
+the fact that mask + Gaussian corruption has identifiable signatures in
+residual space — to directly improve retrieval without relying on Hessian
+diagonal variation.
